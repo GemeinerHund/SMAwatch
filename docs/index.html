@@ -71,12 +71,16 @@
   }
   .pill.up { color: var(--good); background: var(--good-bg); }
   .pill.down { color: var(--critical); background: var(--critical-bg); }
-  .sig { display: inline-block; font-weight: 800; font-size: 22px; letter-spacing: .04em;
-         padding: 4px 14px; border-radius: 10px; margin-bottom: 10px; }
-  .sig.BUY { color: var(--good); background: var(--good-bg); }
-  .sig.HOLD { color: var(--warning); background: var(--warning-bg); }
-  .sig.SELL { color: var(--critical); background: var(--critical-bg); }
-  .rule { color: var(--text-muted); font-size: 12px; margin: -4px 0 10px; }
+  .rule { color: var(--text-muted); font-size: 12px; margin: 8px 0 4px; }
+  .kicker { color: var(--text-secondary); font-size: 13px; font-weight: 600; }
+  .alloc { display: flex; justify-content: space-between; align-items: baseline; margin: 6px 0 8px; font-variant-numeric: tabular-nums; }
+  .alloc .big { font-size: 30px; font-weight: 800; letter-spacing: -0.01em; }
+  .alloc .cash { color: var(--text-secondary); font-size: 18px; font-weight: 600; }
+  .bar { display: flex; gap: 2px; height: 12px; border-radius: 6px; overflow: hidden; background: var(--surface-1); }
+  .bar i { display: block; height: 100%; }
+  .bar .w { background: var(--series-1); }
+  .bar .c { background: var(--grid); flex: 1; }
+  .facts { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin: 12px 0 4px; }
   .stats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin: 14px 0 6px; }
   .stat .k { color: var(--text-muted); font-size: 12px; }
   .stat .v { font-size: 18px; font-weight: 600; font-variant-numeric: tabular-nums; }
@@ -111,11 +115,11 @@
     <p id="updated">Lade Status …</p>
   </header>
   <div id="cards"></div>
-  <footer>S&amp;P 500 und SOX jeweils vs. 160-Tage-SMA · Aktualisierung jeden US-Börsentag 2 Std. nach Handelsstart (ca. 17:30 Uhr)</footer>
+  <footer>Strategie: SOX-Trend (SMA160) + Volatility Targeting 30 % · S&amp;P 500 nur zur Info · Aktualisierung jeden US-Börsentag 2 Std. nach Handelsstart (ca. 17:30 Uhr)</footer>
 </main>
 
 <script>
-const ORDER = ["spx", "sox"];
+const ORDER = ["sox", "spx"];
 const nf = (x, d = 0) => x.toLocaleString("de-DE", { minimumFractionDigits: d, maximumFractionDigits: d });
 const df = iso => { const [y, m, d] = iso.split("-"); return `${d}.${m}.${y}`; };
 const css = v => getComputedStyle(document.documentElement).getPropertyValue(v).trim();
@@ -131,11 +135,9 @@ function card(key, name, r) {
   const el = document.createElement("section");
   el.className = "card";
   const sign = r.diff_pct >= 0 ? "+" : "";
-  const rule = key === "spx"
-    ? "BUY wenn S&amp;P &gt; SMA160 · sonst HOLD wenn SOX &gt; SMA160 · sonst SELL"
-    : "HOLD wenn SOX &gt; SMA160 · sonst BUY";
+  el.className = "card idx";
+  el.dataset.key = key;
   el.innerHTML = `
-    ${r.signal ? `<div class="sig ${r.signal}" aria-label="Signal ${r.signal}">${r.signal}</div><div class="rule">${rule}</div>` : ""}
     <div class="top">
       <div><div class="name">${name}</div><div class="date">${r.live ? "Live-Kurs" : "Schluss"} ${df(r.date)}</div></div>
       <span class="pill ${up ? "up" : "down"}">${up ? "▲ ÜBER" : "▼ UNTER"} ${r.sma_len}d SMA</span>
@@ -281,15 +283,85 @@ function drawChart(wrap, h, n_sma) {
   svg.onpointerleave = e => { if (e.pointerType === "mouse" && !pts.size) hide(); };
 }
 
+const pc = (x, d = 0) => nf(x * 100, d) + " %";
+
+function strategyCard(st) {
+  const el = document.createElement("section");
+  el.className = "card strat";
+  const w = st.weight, prev = st.prev_weight;
+  const delta = prev == null ? "" : (Math.abs(w - prev) < 0.005 ? "unverändert" : (w > prev ? "+" : "−") + nf(Math.abs(w - prev) * 100) + " %-Pkt.");
+  el.innerHTML = `
+    <div class="kicker">Strategie · Trend + SOX (1x), sonst Geldmarkt</div>
+    <div class="alloc"><span class="big">SOX ${pc(w)}</span><span class="cash">Geldmarkt ${pc(st.cash)}</span></div>
+    <div class="bar" role="img" aria-label="SOX ${pc(w)}, Geldmarkt ${pc(st.cash)}">
+      ${w > 0 ? `<i class="w" style="width:${w * 100}%"></i>` : ""}${st.cash > 0 ? `<i class="c"></i>` : ""}</div>
+    <div class="facts">
+      <div class="stat"><div class="k">SOX vs. SMA160</div><div class="v">${st.trend ? "▲ über" : "▼ unter"}</div></div>
+      <div class="stat"><div class="k">Vola ${st.vol_len} T.</div><div class="v">${pc(st.vol, 1)}</div></div>
+      <div class="stat"><div class="k">vs. gestern</div><div class="v">${delta || "–"}</div></div>
+    </div>
+    <div class="rule">SOX &gt; SMA160 → SOX-Quote = min(1x, ${pc(st.target)} / Vola ${st.vol_len} T.), Rest Geldmarkt · SOX &lt; SMA160 → 100 % Geldmarkt</div>
+    <div class="legend"><span><i style="background:var(--series-1)"></i>SOX-Quote, letzte 12 Monate</span></div>
+    <div class="chart"><svg role="img" aria-label="SOX-Quote der Strategie, letzte 12 Monate"></svg><div class="tip"></div></div>`;
+  requestAnimationFrame(() => drawWeights(el.querySelector(".chart"), st.history));
+  return el;
+}
+
+function drawWeights(wrap, h) {
+  const svg = wrap.querySelector("svg"), tip = wrap.querySelector(".tip");
+  const W = wrap.clientWidth || 600, H = 150, L = 6, R = 52, T = 10, B = 22;
+  svg.style.height = H + "px";
+  svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
+  const n = h.dates.length;
+  const x = i => L + (i / (n - 1)) * (W - L - R);
+  const y = v => T + (1 - v) * (H - T - B);
+  // Stufenlinie: Quote gilt jeweils bis zum nächsten Tag
+  let d = `M${x(0)} ${y(h.weight[0])}`;
+  for (let i = 1; i < n; i++) d += `H${x(i).toFixed(1)}V${y(h.weight[i]).toFixed(1)}`;
+  let g = "";
+  for (const v of [0, 0.5, 1]) {
+    g += `<line x1="${L}" x2="${W - R}" y1="${y(v)}" y2="${y(v)}" stroke="${css("--grid")}" stroke-width="1"/>`;
+    g += `<text x="${W - R + 6}" y="${y(v) + 4}" font-size="10" fill="${css("--text-muted")}">${v * 100} %</text>`;
+  }
+  let lastM = "";
+  h.dates.forEach((dd, i) => {
+    const m = dd.slice(0, 7);
+    if (m !== lastM && i > 0 && Number(dd.slice(5, 7)) % 3 === 1)
+      g += `<text x="${x(i)}" y="${H - 6}" font-size="10" fill="${css("--text-muted")}" text-anchor="middle">${dd.slice(5, 7)}/${dd.slice(2, 4)}</text>`;
+    lastM = m;
+  });
+  svg.innerHTML = g +
+    `<path d="${d}V${y(0)}H${x(0)}Z" fill="${css("--series-1")}" opacity="0.15"/>` +
+    `<path d="${d}" fill="none" stroke="${css("--series-1")}" stroke-width="2"/>` +
+    `<line class="xh" y1="${T}" y2="${H - B}" stroke="${css("--text-muted")}" stroke-width="1" opacity="0"/>`;
+  const xh = svg.querySelector(".xh");
+  const show = e => {
+    const rect = svg.getBoundingClientRect();
+    const i = Math.max(0, Math.min(n - 1, Math.round(((e.clientX - rect.left) * W / rect.width - L) / (W - L - R) * (n - 1))));
+    xh.setAttribute("x1", x(i)); xh.setAttribute("x2", x(i)); xh.setAttribute("opacity", 1);
+    tip.innerHTML = `<b>${df(h.dates[i])}</b><br>SOX ${pc(h.weight[i])} · Geldmarkt ${pc(1 - h.weight[i])}`;
+    const tw = tip.offsetWidth, sx = x(i) * rect.width / W;
+    tip.style.left = Math.min(rect.width - tw, Math.max(0, sx - tw / 2)) + "px";
+    tip.style.opacity = 1;
+  };
+  const hide = () => { tip.style.opacity = 0; xh.setAttribute("opacity", 0); };
+  svg.onpointerdown = e => { svg.setPointerCapture(e.pointerId); show(e); };
+  svg.onpointermove = e => { if (e.pointerType === "mouse" || e.buttons || e.pressure) show(e); };
+  svg.onpointerup = svg.onpointercancel = e => { if (e.pointerType !== "mouse") hide(); };
+  svg.onpointerleave = e => { if (e.pointerType === "mouse") hide(); };
+}
+
 load().then(s => {
   const u = new Date(s.quote_utc || s.updated_utc);
   document.getElementById("updated").textContent =
     "Kursstand: " + u.toLocaleString("de-DE", { dateStyle: "medium", timeStyle: "short" }) + " Uhr";
   const cards = document.getElementById("cards");
+  if (s.strategy) cards.appendChild(strategyCard(s.strategy));
   for (const k of ORDER) if (s.indices[k]) cards.appendChild(card(k, s.names[k], s.indices[k]));
   if (s.errors && s.errors.length) cards.insertAdjacentHTML("beforeend", `<p class="err">⚠ ${s.errors.join(" | ")}</p>`);
   let t; window.addEventListener("resize", () => { clearTimeout(t); t = setTimeout(() => {
-    document.querySelectorAll(".card").forEach((c, j) => drawChart(c.querySelector(".chart"), s.indices[ORDER[j]].history, s.indices[ORDER[j]].sma_len));
+    document.querySelectorAll(".card.idx").forEach(c => { const r = s.indices[c.dataset.key]; drawChart(c.querySelector(".chart"), r.history, r.sma_len); });
+    const sc = document.querySelector(".card.strat"); if (sc) drawWeights(sc.querySelector(".chart"), s.strategy.history);
   }, 150); });
 }).catch(e => { document.getElementById("updated").textContent = e.message; });
 </script>

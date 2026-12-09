@@ -8,16 +8,19 @@ für die Status-Webseite.
 
 SMA-Berechnung: die letzten n-1 Schlusskurse plus der aktuelle Kurs, also so,
 wie ein Live-Chart (z. B. TradingView) den SMA im laufenden Handel zeigt.
-Signale: S&P 500 BUY wenn > SMA160; sonst HOLD wenn SOX > SMA160, sonst SELL.
-         SOX HOLD wenn > SMA160, sonst BUY.
-"Kreuzung" heißt: heute auf der anderen Seite als beim gestrigen Schlusskurs.
+Strategie "Trend + SOX (1x), sonst Geldmarkt" mit Volatility Targeting:
+  SOX > SMA160  -> SOX-Quote = min(1x, 30 % / realisierte 20-Tage-Vola), Rest Geldmarkt
+  SOX < SMA160  -> 100 % Geldmarkt
+  Der S&P 500 wird nur informativ angezeigt.
+"Trend gedreht" heißt: SOX heute auf der anderen Seite des SMA160 als beim
+gestrigen Schlusskurs -> Push mit höchster Priorität.
 
 Umgebungsvariablen:
   NTFY_TOPIC    ntfy-Topic (Pflicht für Push; ohne Topic wird nur status.json geschrieben)
   NTFY_SERVER   optional, Standard https://ntfy.sh
   FORCE_NOTIFY  "true" = Zeitfenster und Tagessperre ignorieren (manueller Test)
   PAGES_URL     optional, Link der beim Antippen der Nachricht geöffnet wird
-  ONLY_ON_CROSS "true" = nur bei Kreuzungen pushen (Standard: täglich + Kreuzungen)
+  ONLY_ON_CROSS "true" = nur pushen, wenn der SOX-Trend dreht (Standard: täglich)
   CHECK_AFTER   optional, frühester Prüfzeitpunkt New Yorker Zeit, Standard "11:15"
 """
 from __future__ import annotations
@@ -26,6 +29,7 @@ import csv
 import datetime as dt
 import io
 import json
+import math
 import os
 import sys
 import urllib.parse
@@ -34,6 +38,9 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 HISTORY_DAYS = 260  # ca. 1 Jahr für den Chart auf der Webseite
+VOL_LEN = 20       # Fenster für die realisierte Volatilität (Handelstage)
+VOL_TARGET = 0.30  # Zielvolatilität der SOX-Position (30 % p. a.)
+MAX_LEV = 1.0      # höchstens 1x investiert
 STATUS_FILE = Path(__file__).parent / "docs" / "status.json"
 NY = ZoneInfo("America/New_York")
 BERLIN = ZoneInfo("Europe/Berlin")
@@ -123,6 +130,15 @@ def analyse(rows: list[tuple[str, float]], n: int) -> dict:
         s += px[i] - px[i - n]
         sma[i] = s / n
 
+    # Realisierte Volatilität: Standardabweichung der letzten VOL_LEN
+    # Log-Renditen, annualisiert mit Wurzel(252)
+    rets = [math.log(px[k] / px[k - 1]) for k in range(1, len(px))]
+    vol: list[float | None] = [None] * len(px)
+    for k in range(VOL_LEN, len(px)):
+        w = rets[k - VOL_LEN:k]  # Renditen bis einschließlich Tag k
+        m = sum(w) / VOL_LEN
+        vol[k] = math.sqrt(sum((x - m) ** 2 for x in w) / (VOL_LEN - 1)) * math.sqrt(252)
+
     i = len(px) - 1
     above = px[i] > sma[i]
     prev_above = px[i - 1] > sma[i - 1]  # gestriger Schlusskurs vs. gestriger SMA
@@ -142,10 +158,12 @@ def analyse(rows: list[tuple[str, float]], n: int) -> dict:
         "crossed": above != prev_above,
         "since": dates[j],
         "streak_days": i - j + 1,
+        "vol": round(vol[i], 4),
         "history": {
             "dates": dates[start:],
             "close": [round(c, 2) for c in px[start:]],
             "sma": [round(x, 2) for x in sma[start:]],
+            "vol": [round(x, 4) for x in vol[start:]],
         },
     }
 
@@ -160,21 +178,49 @@ def de_date(iso: str) -> str:
     return dt.date.fromisoformat(iso).strftime("%d.%m.%Y")
 
 
-def signals(results: dict) -> dict:
-    """S&P 500: BUY wenn > SMA160; sonst HOLD wenn SOX > SMA160, sonst SELL.
-    SOX: HOLD wenn > SMA160, sonst BUY."""
-    out = {}
-    spx, sox = results.get("spx"), results.get("sox")
-    if sox:
-        out["sox"] = "HOLD" if sox["above"] else "BUY"
-    if spx:
-        if spx["above"]:
-            out["spx"] = "BUY"
-        elif sox:
-            out["spx"] = "HOLD" if sox["above"] else "SELL"
-        else:
-            out["spx"] = "?"  # SOX-Daten fehlen, Signal nicht bestimmbar
-    return out
+def weight(above: bool, vol: float) -> float:
+    """Trend + SOX (1x), sonst Geldmarkt, mit Volatility Targeting:
+    SOX über SMA160 -> SOX-Quote = min(1x, 30 % / realisierte 20-Tage-Vola), Rest Geldmarkt.
+    SOX unter SMA160 -> 100 % Geldmarkt."""
+    if not above or not vol:
+        return 0.0
+    return min(MAX_LEV, VOL_TARGET / vol)
+
+
+def strategy(sox: dict) -> dict:
+    h = sox["history"]
+    w_hist = [round(weight(c > m, v), 4) for c, m, v in zip(h["close"], h["sma"], h["vol"])]
+    w = weight(sox["above"], sox["vol"])
+    return {
+        "weight": round(w, 4),
+        "cash": round(1 - w, 4),
+        "trend": sox["above"],
+        "trend_changed": sox["crossed"],
+        "vol": sox["vol"],
+        "vol_len": VOL_LEN,
+        "target": VOL_TARGET,
+        "max_lev": MAX_LEV,
+        "prev_weight": w_hist[-2] if len(w_hist) > 1 else None,
+        "history": {"dates": h["dates"], "weight": w_hist},
+    }
+
+
+def pct(x: float, dec: int = 0) -> str:
+    return de_num(x * 100, dec) + " %"
+
+
+def strategy_lines(st: dict) -> str:
+    trend = "▲ über" if st["trend"] else "▼ unter"
+    out = [f"Strategie: SOX {pct(st['weight'])} · Geldmarkt {pct(st['cash'])}",
+           f"  Trend: SOX {trend} SMA160" + (" (heute gedreht!)" if st["trend_changed"] else "")]
+    if st["trend"]:
+        capped = " (Deckel 1x)" if st["weight"] >= st["max_lev"] else ""
+        out.append(f"  Vola {st['vol_len']}T: {pct(st['vol'], 1)} → 30 % / {pct(st['vol'], 1)} = {pct(st['weight'])}{capped}")
+    else:
+        out.append(f"  Vola {st['vol_len']}T: {pct(st['vol'], 1)} (ohne Trend nicht investiert)")
+    if st["prev_weight"] is not None:
+        out.append(f"  Gestern (Schluss): SOX {pct(st['prev_weight'])}")
+    return "\n".join(out)
 
 
 def line_for(idx: dict, r: dict) -> str:
@@ -182,7 +228,7 @@ def line_for(idx: dict, r: dict) -> str:
     sign = "+" if r["diff_pct"] >= 0 else ""
     days = r["streak_days"]
     cross = " (seit gestern gekreuzt!)" if r["crossed"] else ""
-    return (f"{r['signal']} {idx['short']} {arrow} SMA{r['sma_len']}{cross}\n"
+    return (f"{idx['short']} {arrow} SMA{r['sma_len']}{cross}\n"
             f"  {de_num(r['price'])} vs. {de_num(r['sma'])} ({sign}{de_num(r['diff_pct'], 1)} %)\n"
             f"  seit {de_date(r['since'])} · {days} Handelstag{'e' if days != 1 else ''}")
 
@@ -250,13 +296,12 @@ def main() -> int:
     if not force and not any(r["live"] for r in results.values()):
         print("Kein Kurs von heute – US-Börse vermutlich geschlossen (Feiertag)."); return 0
 
-    for k, sig in signals(results).items():
-        results[k]["signal"] = sig
+    st = strategy(results["sox"]) if "sox" in results else None
 
     qt = max(quote_times) if quote_times else None
     kurszeit = (dt.datetime.fromtimestamp(qt, BERLIN).strftime("%H:%M Uhr") if qt else "")
 
-    lines = []
+    lines = [strategy_lines(st), ""] if st else ["⚠ Keine SOX-Daten – Strategie nicht berechenbar", ""]
     for idx in INDICES:
         r = results.get(idx["key"])
         if r:
@@ -269,18 +314,17 @@ def main() -> int:
     msg = "\n".join(lines)
     print(msg)
 
-    crosses = [(i, results[i["key"]]) for i in INDICES if i["key"] in results and results[i["key"]]["crossed"]]
     sent = False
-    if crosses:
-        parts = [f"{i['short']} {'über' if r['above'] else 'unter'} SMA{r['sma_len']}" for i, r in crosses]
-        up = all(r["above"] for _, r in crosses)
-        sig = " | ".join(f"{i['short']}: {results[i['key']]['signal']}" for i in INDICES if i["key"] in results)
-        ntfy(f"🚨 {sig} – Kreuzung " + ", ".join(parts), msg, 5,
-             ["rotating_light", "chart_with_upwards_trend" if up else "chart_with_downwards_trend"])
+    if st and st["trend_changed"]:
+        if st["trend"]:
+            title = f"🚨 Trend gedreht: SOX über SMA160 → SOX {pct(st['weight'])}"
+        else:
+            title = "🚨 Trend gedreht: SOX unter SMA160 → 100 % Geldmarkt"
+        ntfy(title, msg, 5, ["rotating_light", "chart_with_upwards_trend" if st["trend"] else "chart_with_downwards_trend"])
         sent = True
     elif not only_cross or force:
-        sig = " | ".join(f"{i['short']}: {results[i['key']]['signal']}" for i in INDICES if i["key"] in results)
-        ntfy(f"{sig} ({kurszeit})".replace(" ()", ""), msg, 3, ["bar_chart"])
+        title = (f"SOX {pct(st['weight'])} · Geldmarkt {pct(st['cash'])}" if st else "SMAwatch: SOX-Daten fehlen")
+        ntfy(f"{title} ({kurszeit})".replace(" ()", ""), msg, 3, ["bar_chart"])
         sent = True
 
     STATUS_FILE.parent.mkdir(parents=True, exist_ok=True)
@@ -292,6 +336,7 @@ def main() -> int:
         "sent_date": today if (not force and (sent or only_cross)) else old.get("sent_date"),
         "names": {i["key"]: i["name"] for i in INDICES},
         "errors": errors,
+        "strategy": st,
         "indices": results,
     }, ensure_ascii=False, indent=1), "utf-8")
     return 0
